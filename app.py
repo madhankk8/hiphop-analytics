@@ -1,4 +1,5 @@
 import os
+from typing import List, Optional
 
 import numpy as np
 import pandas as pd
@@ -6,7 +7,9 @@ import plotly.express as px
 import streamlit as st
 from dotenv import load_dotenv
 from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.tools import tool
 
 load_dotenv()
 
@@ -25,15 +28,20 @@ FEATURES = ["danceability", "energy", "speechiness", "valence", "acousticness", 
 
 def style(fig, title=None, height=340):
     """Give every chart the same clean, dashboard-style look."""
+    # Title sits at the very top; the legend gets its own row just below it,
+    # so the two never overlap (positions are in pixels of the whole chart box).
     fig.update_layout(
         template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         height=height,
-        margin=dict(l=10, r=10, t=50 if title else 10, b=10),
-        title=dict(text=title, x=0, font=dict(size=15)),
+        margin=dict(l=10, r=10, t=80 if title else 40, b=10),
+        title=dict(text=title, x=0, xref="container", xanchor="left", pad=dict(l=12),
+                   y=1 - 8 / height, yref="container", yanchor="top", font=dict(size=15)),
         font=dict(size=12),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, title_text=""),
+        legend=dict(orientation="h", x=0.01, xref="container", xanchor="left",
+                    y=1 - (38 if title else 6) / height, yref="container", yanchor="top",
+                    title_text=""),
         barcornerradius=4,
         bargap=0.25,
     )
@@ -65,12 +73,18 @@ def load_data():
     df = df.drop_duplicates(subset=["track_id", "track_genre"])
     report["Duplicate tracks within a genre"] = before - len(df)
 
-    # Rule 4: zeros that really mean "unknown"
+    # Rule 4: popularity 0 means Spotify has no score for the track, not "unpopular".
+    # The whole app is about popularity, so these tracks are left out.
+    before = len(df)
+    df = df[df["popularity"] > 0]
+    report["Popularity = 0 (no score) removed"] = before - len(df)
+
+    # Rule 5: other zeros that really mean "unknown"
     report["Tempo = 0 set to missing"] = int((df["tempo"] == 0).sum())
     df["tempo"] = df["tempo"].replace(0, np.nan)
     df["time_signature"] = df["time_signature"].replace(0, np.nan)
 
-    # Rule 5: helper columns
+    # Rule 6: helper columns
     df["duration_min"] = (df["duration_ms"] / 60000).round(2)
     df["main_artist"] = df["artists"].str.split(";").str[0]
     df["lyrics"] = np.where(df["explicit"], "Explicit", "Clean")
@@ -143,6 +157,11 @@ def ai_insights(stats_text):
         ("human", "{stats}"),
     ])
     response = (prompt | llm).invoke({"stats": stats_text})
+    return get_text(response)
+
+
+def get_text(response):
+    """Pull out only the text parts of Claude's reply (skip any thinking)."""
     if isinstance(response.content, str):
         return response.content
     return "".join(
@@ -150,6 +169,147 @@ def ai_insights(stats_text):
         for block in response.content
         if isinstance(block, dict) and block.get("type") == "text"
     )
+
+
+def find_outliers(data, max_per_feature=5):
+    """Tracks far outside the normal range for each feature (the 1.5 x IQR rule)."""
+    rows = []
+    for f in FEATURES + ["tempo", "duration_min"]:
+        values = data[f].dropna()
+        if len(values) < 10:
+            continue
+        q1, q3 = values.quantile([0.25, 0.75])
+        iqr = q3 - q1
+        low, high = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        out = data[(data[f] < low) | (data[f] > high)]
+        if out.empty:
+            continue
+        # keep the most extreme ones (furthest from the median)
+        out = out.assign(gap=(out[f] - values.median()).abs()).nlargest(max_per_feature, "gap")
+        for _, r in out.iterrows():
+            rows.append({
+                "feature": f,
+                "artist": r["main_artist"],
+                "track": r["track_name"],
+                "value": round(r[f], 2),
+                "normal range": f"{low:.2f} to {high:.2f}",
+                "popularity": r["popularity"],
+            })
+    return pd.DataFrame(rows)
+
+
+GROUP_COLUMNS = ["track_genre", "main_artist", "lyrics", "popularity_band", "key", "mode", "time_signature"]
+NUMBER_COLUMNS = FEATURES + ["popularity", "tempo", "duration_min", "loudness", "instrumentalness"]
+SHOW_COLUMNS = ["main_artist", "track_name", "track_genre", "popularity", "lyrics"] + FEATURES + ["tempo", "duration_min"]
+
+
+def make_query_tool(data_all):
+    """Build a safe data tool Claude can call. It runs fixed pandas steps, never free-form code."""
+
+    @tool
+    def query_tracks(
+        genres: Optional[List[str]] = None,
+        artist: Optional[str] = None,
+        track: Optional[str] = None,
+        min_popularity: int = 0,
+        max_popularity: int = 100,
+        lyrics: str = "all",
+        group_by: Optional[str] = None,
+        metric: str = "popularity",
+        agg: str = "list",
+        sort: str = "desc",
+        limit: int = 10,
+    ) -> str:
+        """Query the cleaned Spotify dataset (113,549 tracks, 125 genres) with exact pandas results.
+
+        Args:
+            genres: genre names to include, e.g. ["hip-hop"] or ["hip-hop", "pop"]. None = all genres.
+            artist: text to match in the artists field (case-insensitive), e.g. "Eminem".
+            track: text to match in the track name (case-insensitive).
+            min_popularity: lowest popularity to include (0-100).
+            max_popularity: highest popularity to include (0-100).
+            lyrics: "all", "explicit" or "clean".
+            group_by: one of track_genre, main_artist, lyrics, popularity_band, key, mode, time_signature. None = no grouping.
+            metric: numeric column to rank or aggregate: danceability, energy, speechiness, valence, acousticness, liveness, popularity, tempo, duration_min, loudness, instrumentalness.
+            agg: "list" (show tracks sorted by metric), "count", "mean", "median", "min", "max" or "sum".
+            sort: "desc" or "asc".
+            limit: how many rows to return (max 50).
+        """
+        d = data_all
+        if genres:
+            d = d[d["track_genre"].isin(genres)]
+        if artist:
+            d = d[d["artists"].str.contains(artist, case=False, na=False, regex=False)]
+        if track:
+            d = d[d["track_name"].str.contains(track, case=False, na=False, regex=False)]
+        d = d[d["popularity"].between(min_popularity, max_popularity)]
+        if lyrics == "explicit":
+            d = d[d["explicit"]]
+        elif lyrics == "clean":
+            d = d[~d["explicit"]]
+
+        if d.empty:
+            return "No tracks match these conditions."
+        if metric not in NUMBER_COLUMNS:
+            return f"Unknown metric '{metric}'. Use one of: {', '.join(NUMBER_COLUMNS)}."
+        limit = max(1, min(int(limit), 50))
+        ascending = sort == "asc"
+        header = f"{len(d):,} tracks matched.\n"
+
+        if group_by:
+            if group_by not in GROUP_COLUMNS:
+                return f"Unknown group_by '{group_by}'. Use one of: {', '.join(GROUP_COLUMNS)}."
+            grouped = d.groupby(group_by, observed=True)
+            if agg in ("count", "list"):
+                result = grouped.size().rename("tracks")
+            else:
+                result = grouped[metric].agg(agg).round(3).rename(f"{agg} {metric}")
+            result = result.sort_values(ascending=ascending).head(limit)
+            return header + result.to_string()
+
+        if agg == "list":
+            rows = d.sort_values(metric, ascending=ascending).head(limit)[SHOW_COLUMNS].round(3)
+            return header + rows.to_string(index=False)
+        if agg == "count":
+            return header.strip()
+        value = d[metric].agg(agg)
+        return header + f"{agg} {metric}: {value:.3f}"
+
+    return query_tracks
+
+
+CHAT_SYSTEM = (
+    "You are a friendly music data analyst inside a Hip-Hop Analytics dashboard built on a "
+    "cleaned Spotify dataset. ALWAYS use the query_tracks tool to get numbers; never guess "
+    "or estimate figures. You may call it several times (for example once per genre or "
+    "artist). If the user doesn't name a genre, assume hip-hop. Audio features run 0-1; "
+    "popularity runs 0-100. Quote the exact numbers from the tool results. If the data "
+    "can't answer the question (e.g. lyrics content, release years, streams), say so plainly. "
+    "Keep answers under 150 words."
+)
+
+
+def ask_data(data_all, history, max_rounds=6):
+    """Let Claude call the query tool as many times as it needs, then answer."""
+    query_tool = make_query_tool(data_all)
+    llm = ChatAnthropic(model="claude-haiku-5-5", max_tokens=4000).bind_tools([query_tool])
+
+    messages = [SystemMessage(CHAT_SYSTEM)]
+    for m in history:
+        messages.append(HumanMessage(m["content"]) if m["role"] == "user" else AIMessage(m["content"]))
+
+    queries = []
+    for _ in range(max_rounds):
+        response = llm.invoke(messages)
+        messages.append(response)
+        if not response.tool_calls:
+            return get_text(response), queries
+        for call in response.tool_calls:
+            result = query_tool.invoke(call["args"])
+            queries.append(call["args"])
+            messages.append(ToolMessage(content=result, tool_call_id=call["id"]))
+
+    return "I needed too many lookups for that one. Try asking a narrower question.", queries
 
 
 df, report = load_data()
@@ -235,7 +395,8 @@ with tab_overview:
             color_discrete_sequence=[FOCUS],
             labels={"avg_popularity": "Average popularity", "main_artist": ""},
         )
-        show(style(fig, "Top artists by average popularity (3+ tracks)"))
+        show(style(fig, "Top artists by average popularity"))
+        st.caption("Artists with at least 3 tracks in the current selection.")
 
     with right:
         fig = px.histogram(
@@ -261,7 +422,7 @@ with tab_overview:
             labels={"avg_popularity": "Average popularity", "lyrics": ""},
         )
         fig.update_layout(showlegend=False)
-        show(style(fig, "Explicit vs clean: average popularity"))
+        show(style(fig, "Explicit vs clean popularity"))
 
     with right:
         fig = px.histogram(
@@ -301,17 +462,23 @@ with tab_hit:
                 color_discrete_map={"Hits": FOCUS, "Other tracks": MUTED},
                 labels={"feature": "", "average": "Average (0–1)", "group": ""},
             )
-            show(style(fig, "Hits vs other tracks: average audio profile", height=400))
+            show(style(fig, "Audio profile: hits vs others", height=400))
 
     with right:
         feature = st.selectbox("Feature vs popularity", FEATURES + ["tempo", "duration_min"])
+        rated = hiphop[hiphop["popularity"] > 0]  # popularity 0 usually means "no data"
         fig = px.scatter(
-            hiphop, x=feature, y="popularity",
+            rated, x=feature, y="popularity",
             color="lyrics", color_discrete_map=LYRICS_COLORS,
             hover_data=["main_artist", "track_name"], opacity=0.7,
+            labels={feature: feature.replace("_", " ").capitalize(), "popularity": "Popularity"},
         )
         fig.update_traces(marker=dict(size=8, line=dict(width=1, color="#191919")))
-        show(style(fig, f"Does {feature} drive popularity?", height=330))
+        show(style(fig, f"Does {feature.replace('_', ' ')} drive popularity?", height=400))
+        hidden = len(hiphop) - len(rated)
+        if hidden:
+            st.caption(f"{hidden} tracks with popularity 0 are hidden here: on Spotify that "
+                       "usually means missing data rather than a real score.")
 
 # ---------- Tab: Hip-hop vs genres ----------
 with tab_genres:
@@ -382,7 +549,6 @@ with tab_dna:
             style(fig, "Your track vs the average hit", height=440)
             fig.update_layout(
                 polar=dict(bgcolor="rgba(0,0,0,0)", radialaxis=dict(range=[0, 1])),
-                legend=dict(orientation="h", y=-0.12, yanchor="top", x=0.5, xanchor="center"),
             )
             show(fig)
 
@@ -431,11 +597,70 @@ with tab_ai:
         with st.expander("See the numbers Claude receives"):
             st.text(stats_text)
 
+    # ---------- Outliers (calculated with pandas, not guessed by AI) ----------
+    st.divider()
+    st.subheader("🔎 Outliers")
+    st.caption(
+        "Tracks far outside the normal range for a feature, using the 1.5 x IQR rule "
+        "on the hip-hop tracks in view (up to 5 most extreme per feature)."
+    )
+    outliers = find_outliers(hiphop)
+    if outliers.empty:
+        st.info("No outliers in the current selection.")
+    else:
+        st.dataframe(outliers, width="stretch", hide_index=True)
+
+    # ---------- Chat with the data ----------
+    st.divider()
+    st.subheader("💬 Ask your data")
+
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        st.info("Add ANTHROPIC_API_KEY to a .env file to turn on the chat.")
+    else:
+        st.caption(
+            "Ask anything the data can answer, e.g. 'Which Eminem track is the most energetic?', "
+            "'Average tempo of explicit vs clean hip-hop?', 'Top 5 genres by speechiness'. "
+            "Claude looks up exact numbers with a safe data tool before answering."
+        )
+
+        # st.session_state keeps the conversation between reruns
+        if "messages" not in st.session_state:
+            st.session_state.messages = []
+
+        for m in st.session_state.messages:
+            with st.chat_message(m["role"]):
+                st.markdown(m["content"])
+                if m.get("queries"):
+                    with st.expander(f"🔧 {len(m['queries'])} data lookup(s)"):
+                        st.json(m["queries"])
+
+        if question := st.chat_input("Ask about the music data..."):
+            st.session_state.messages.append({"role": "user", "content": question})
+            with st.chat_message("user"):
+                st.markdown(question)
+            with st.chat_message("assistant"):
+                with st.spinner("Looking it up in the data..."):
+                    history = [{"role": m["role"], "content": m["content"]}
+                               for m in st.session_state.messages]
+                    answer, queries = ask_data(df, history)
+                st.markdown(answer)
+                if queries:
+                    with st.expander(f"🔧 {len(queries)} data lookup(s)"):
+                        st.json(queries)
+            st.session_state.messages.append(
+                {"role": "assistant", "content": answer, "queries": queries}
+            )
+
+        if st.session_state.messages and st.button("🗑️ Clear chat"):
+            st.session_state.messages = []
+            st.rerun()
+
 # ---------- Tab: Data quality ----------
 with tab_quality:
     st.subheader("How the data was cleaned")
     st.table(pd.DataFrame(report.items(), columns=["Step", "Rows"]))
     st.caption(
         "Songs tagged with more than one genre are kept once per genre, so genre "
-        "comparisons stay fair. Tempo and time signature of 0 are treated as missing."
+        "comparisons stay fair. Popularity 0 means Spotify has no score for a track, so "
+        "those tracks are removed; tempo and time signature of 0 are treated as missing."
     )
