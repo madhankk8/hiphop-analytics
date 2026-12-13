@@ -2,6 +2,12 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+import os
+from dotenv import load_dotenv
+from langchain_anthropic import ChatAnthropic
+from langchain_core.prompts import ChatPromptTemplate
+
+load_dotenv()
 
 st.set_page_config(page_title="Hip-Hop Analytics", page_icon="🎤", layout="wide")
 
@@ -64,6 +70,54 @@ def feature_averages(data, group_col):
         .melt(id_vars=group_col, var_name="feature", value_name="average")
     )
 
+def build_stats_text(hiphop, grouped, compare):
+    """Turn the current filtered data into a compact text summary for Claude."""
+    parts = [
+        f"Hip-hop tracks in view: {len(hiphop)}",
+        f"Average popularity: {hiphop['popularity'].mean():.1f}",
+        f"Explicit share: {hiphop['explicit'].mean() * 100:.0f}%",
+    ]
+
+    if grouped["group"].nunique() == 2:
+        hit_profile = grouped.groupby("group")[FEATURES + ["tempo", "duration_min"]].mean().round(2)
+        parts.append("Hits vs other hip-hop tracks (averages):\n" + hit_profile.to_string())
+
+    if compare["track_genre"].nunique() > 1:
+        genre_profile = (
+            compare.groupby("track_genre")[FEATURES + ["popularity"]].mean().round(2)
+        )
+        parts.append("Genre comparison (averages):\n" + genre_profile.to_string())
+
+    top = (
+        hiphop.groupby("main_artist")["popularity"].agg(["count", "mean"]).round(1)
+        .query("count >= 3").sort_values("mean", ascending=False).head(5)
+    )
+    if not top.empty:
+        parts.append("Top artists (3+ tracks), track count and avg popularity:\n" + top.to_string())
+
+    return "\n\n".join(parts)
+
+
+@st.cache_data(show_spinner=False)  # same numbers = reuse the answer, no extra API cost
+def ai_insights(stats_text):
+    llm = ChatAnthropic(model="claude-haiku-5-5", max_tokens=4000)
+    prompt = ChatPromptTemplate.from_messages([
+        ("system",
+         "You are a music data analyst. Use ONLY the numbers provided; never invent "
+         "figures. Write 3-5 short bullet-point findings about what separates hit "
+         "hip-hop tracks and how hip-hop differs from the other genres, quoting the "
+         "numbers. End with one line starting 'Tip for an aspiring rapper:'. "
+         "Keep it under 200 words."),
+        ("human", "{stats}"),
+    ])
+    response = (prompt | llm).invoke({"stats": stats_text})
+    if isinstance(response.content, str):
+        return response.content
+    return "".join(
+        block.get("text", "")
+        for block in response.content
+        if isinstance(block, dict) and block.get("type") == "text"
+    )
 
 df, report = load_data()
 hiphop_all = df[df["track_genre"] == "hip-hop"]
@@ -115,8 +169,8 @@ c2.metric("Artists", f"{hiphop['main_artist'].nunique():,}")
 c3.metric("Avg popularity", f"{hiphop['popularity'].mean():.1f}")
 c4.metric("Avg tempo (BPM)", f"{hiphop['tempo'].mean():.0f}")
 
-tab_overview, tab_hit, tab_genres, tab_quality = st.tabs(
-    ["📊 Overview", "🔥 What makes a hit", "🆚 Hip-hop vs genres", "🧹 Data quality"]
+tab_overview, tab_hit, tab_genres, tab_ai, tab_quality = st.tabs(
+    ["📊 Overview", "🔥 What makes a hit", "🆚 Hip-hop vs genres", "🤖 AI insights", "🧹 Data quality"]
 )
 
 # ---------- Tab 1: Overview ----------
@@ -212,6 +266,26 @@ with tab_genres:
         )
         fig.update_layout(showlegend=False)
         st.plotly_chart(fig, width="stretch")
+
+# ---------- Tab: AI insights ----------
+with tab_ai:
+    st.subheader("🤖 AI insights")
+    st.caption(
+        "Claude reads the summary numbers behind the current filters (not raw rows) "
+        "and explains the patterns. It's told to use only these numbers."
+    )
+
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        st.info("Add ANTHROPIC_API_KEY to a .env file to turn on AI insights.")
+    else:
+        stats_text = build_stats_text(hiphop, grouped, compare)
+
+        if st.button("✨ Generate insights", type="primary"):
+            with st.spinner("Claude is reading the numbers..."):
+                st.markdown(ai_insights(stats_text))
+
+        with st.expander("See the numbers Claude receives"):
+            st.text(stats_text)
 
 # ---------- Tab 4: Data quality ----------
 with tab_quality:
